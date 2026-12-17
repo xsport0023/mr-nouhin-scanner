@@ -475,6 +475,10 @@
       const COMPLETION_RECOVERY_STORAGE_KEY = 'scannerCompletionRecoveryV1';
       const COMPLETION_RECOVERY_SCHEMA_VERSION = 1;
       const COMPLETION_RECOVERY_BUILD = '20260821-s4-v1';
+      // ★照会が「未実行」と答えた記録を片付けてよい、確定を送ってからの時間（判断235）。
+      // 確定はロックを最大10秒待ち（サーバーの LSP_EXECUTE_LOCK_WAIT_MS_）、Apps Script の1回の実行は最長6分。
+      // 10分を過ぎて始まる確定は無いので、そのあとの「未実行」は確かな未実行として記録を消す
+      const COMPLETION_RECOVERY_NOT_ATTEMPTED_CLEAR_MS = 10 * 60 * 1000;
       const PERF_SAMPLE_LIMIT = 200;
       // **保存する版と、読み込みで通す版は、同じ定数から決める。**
       // 2026-08-19、ここを2つの数字に分けていたために、版を上げた日から
@@ -565,6 +569,26 @@
 
       function clearCompletionRecoveryCapsule_() {
         try { localStorage.removeItem(COMPLETION_RECOVERY_STORAGE_KEY); } catch (error) { /* 残れば次回も安全なstatusへ戻る */ }
+      }
+
+      /**
+       * 照会が「未実行」（ok:true・attempted が明示の false）と答えたときだけ呼ぶ。判断235。
+       * 端末の記録が**照会した計画**で、**照会を送る直前の時刻**（queriedAtMs）に、確定を送ってから
+       * 既に10分以上たっていれば消して true を返す（判断237。実装レビュー第1巡 R1-1）。
+       * ★応答を処理する時刻で測らない——10分になる前に取った「未実行」が、画面の休止などで10分をまたいで
+       * 処理されると、そのあとに始まった確定の手掛かりを消しうる。またいだら残し、次の照会で確かめる。
+       * 10分は運用上の猶予であり、将来の確定を締め出す仕組みではない（それはサーバーの変更。範囲外）
+       * 記録が無い・読めない・別の計画・送った時刻が読めない／未来／10分未満なら消さない（今どおり残す）
+       */
+      function clearStaleNotAttemptedRecovery_(planId, queriedAtMs) {
+        const capsule = readCompletionRecoveryCapsule_();
+        if (!capsule || !validCompletionRecoveryCapsule_(capsule) || capsule.plan_id !== planId) return false;
+        const sentAt = Date.parse(capsule.sent_at);
+        if (!Number.isFinite(sentAt) || !Number.isFinite(queriedAtMs)) return false;
+        const elapsed = queriedAtMs - sentAt;
+        if (!(elapsed >= COMPLETION_RECOVERY_NOT_ATTEMPTED_CLEAR_MS)) return false;
+        clearCompletionRecoveryCapsule_();
+        return readCompletionRecoveryCapsule_() === null;
       }
 
       function showCompletionRecoverySafeStop_(message) {
@@ -3044,6 +3068,8 @@
           showToast('処理計画IDがないため結果を確認できません。最初から読み取り直してください。', 'warning');
           return;
         }
+        // ★照会した計画ID（判断237。R1-2）。応答の計画ID がこれと違えば、記録も画面の計画も変えない
+        const requestedPlanId = completionPlanId;
         if (requestInFlight && !automatic) {
           showToast('結果を確認中です。完了するまでお待ちください。', 'warning');
           return;
@@ -3060,8 +3086,10 @@
               : '発送確定の結果を確認しています…\n読み取り専用です。外部処理は実行しません。');
             try {
               const request = buildApiRequest_({
-                action: 'ship_done_status', id_token: idToken, plan_id: completionPlanId
+                action: 'ship_done_status', id_token: idToken, plan_id: requestedPlanId
               }, { logicalRequestId, transportAttempt: attempt });
+              // ★照会を送る直前の時刻（判断237。R1-1）。記録を消すかの10分はこの時刻で測る
+              const queriedAtMs = Date.now();
               const result = await fetchJsonWithPerformance('ship_done_status', request.body, null, request.options);
               const data = result.data || {};
               measurement = result.measurement;
@@ -3072,14 +3100,30 @@
                 finishRequestPerformance(measurement, 'api_error');
                 return;
               }
-              if (!data.ok) {
+              if (data.ok !== true) {
                 showScreen('completion-result-screen');
                 showToast(data.error || '結果を確認できませんでした。もう一度確認してください。', 'error');
                 finishRequestPerformance(measurement, 'api_error');
                 return;
               }
+              if (data.plan_id !== requestedPlanId) {
+                // ★応答が照会した計画を名乗らない（判断237。R1-2）。記録も画面の計画も変えず、照会へ戻す。
+                // ★確定は押せなくし、「次の発送へ」も解く（判断238。R2-1）——計画の保存結果の照会（P8）で
+                // 復元した直後は確定が押せるので、ここで抜けるだけだと押せるまま残る
+                completionCanStartNextShipment = false;
+                const confirmButton = document.getElementById('completion-confirm-button');
+                confirmButton.disabled = true;
+                confirmButton.textContent = '照会し直してください';
+                document.getElementById('completion-result-notice').textContent
+                  = '照会の応答が照会した処理計画と一致しません。確定は送らず、もう一度「結果を確認する（読み取り専用）」を押してください。';
+                showScreen('completion-result-screen');
+                document.getElementById('completion-status-button').hidden = false;
+                showToast('照会の応答が照会した処理計画と一致しません。もう一度「結果を確認する」を押してください。', 'error');
+                finishRequestPerformance(measurement, 'api_error');
+                return;
+              }
               // ok:true の complete:false も確定した応答。自動照会は繰り返さない。
-              renderCompletionPlanStatus_(data);
+              renderCompletionPlanStatus_(data, { queriedAtMs });
               finishRequestPerformance(measurement, 'success');
               return;
             } catch (error) {
@@ -3107,7 +3151,7 @@
         }
       }
 
-      function renderCompletionPlanStatus_(data) {
+      function renderCompletionPlanStatus_(data, meta = {}) {
         const confirm = document.getElementById('completion-confirm-button');
         const notice = document.getElementById('completion-result-notice');
         const statusButton = document.getElementById('completion-status-button');
@@ -3139,7 +3183,11 @@
         if (data.attempted !== true) {
           confirm.textContent = '未実行';
           setCompletionStatusDetails_([]);
-          notice.textContent = '実行されていません。外部処理は起きていないため、最初から読み取り直せます。';
+          // ★確かな未実行（明示の false・送ってから10分以上）なら端末の記録を片付ける。
+          // 残すと、開くたびにこの画面へ戻り、別の確定も送れない（判断235）
+          const cleared = data.attempted === false && clearStaleNotAttemptedRecovery_(completionPlanId, meta.queriedAtMs);
+          notice.textContent = '実行されていません。外部処理は起きていないため、最初から読み取り直せます。'
+            + (cleared ? 'この端末に残っていた確定の記録は片付けました（次に開いたときは表示されません）。' : '');
           showToast('発送確定はまだ実行されていません。', 'warning');
           return;
         }
