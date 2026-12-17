@@ -358,6 +358,9 @@
       // complete:true の結果を確認したときだけ、次の発送へ進める。
       let completionCanStartNextShipment = false;
       let shippingItems = [];
+      // 発送準備の確定が済んで完了画面を出したら true。次の開始（startShippingMode）と
+      // モード選択へ戻るときに false へ戻す。終わった作業で破棄の確認を出さないために見る（判断232）
+      let shipPrepCompleted = false;
       let shippingContext = null;
       // 発送準備の情報を取得・再確認している最中は「通信中」（要件 B2。判断117）
       let shippingContextLoading = false;
@@ -1712,11 +1715,18 @@
           showToast('処理中です。処理結果を確認してからモード選択へ戻ってください。', 'warning');
           return;
         }
-        const hasWork = shippingItems.length || completionOrders.length || completionLabelValues.length
-          || printJobs.some(job => job.state === 'queued' || job.state === 'requesting') || completionPlanId || completionPlanRequestId;
+        // ★終わった作業は「未完了」と数えない（判断232）。発送準備の確定が済んだあと・納品の確定が
+        // 完了したあと（「次の発送へ」）に残る読み取りの値は、次の開始で捨てるだけで失うものが無い。
+        // 途中の状態（確定の前・要確認・処理中・計画の保存の確認待ち）と、印刷の未送信の待ちは今どおり数える
+        const shippingWork = !shipPrepCompleted && shippingItems.length > 0;
+        const completionWork = !completionCanStartNextShipment
+          && Boolean(completionOrders.length || completionLabelValues.length || completionPlanId || completionPlanRequestId);
+        const hasWork = shippingWork || completionWork
+          || printJobs.some(job => job.state === 'queued' || job.state === 'requesting');
         if (hasWork && !window.confirm('現在の読み取り・未完了の作業を破棄して、処理モード選択へ戻りますか？')) return;
         resetPrintBatch();
         shippingItems = [];
+        shipPrepCompleted = false;
         shippingContext = null;
         pendingFinalize = null;
         pendingIssueData = null;
@@ -1939,6 +1949,7 @@
       async function startShippingMode() {
         currentMode = 'shipping';
         shippingItems = [];
+        shipPrepCompleted = false;
         // **有効なうちは捨てない。** 捨てると必ず取りに行くことになる
         if (!shippingContextStillValid_(shippingContext)) discardShippingContext_();
         pendingFinalize = null;
@@ -3719,6 +3730,8 @@
       }
 
       function renderShipPrepComplete_(data) {
+        // 確定が済んだ（成功の応答・照会で complete:true）ときだけ呼ばれる。完了画面の「モード選択へ戻る」で確認を出さない（判断232）
+        shipPrepCompleted = true;
         const artifacts = Array.isArray(data.artifacts) ? data.artifacts : [];
         const warnings = artifacts.flatMap(artifact => artifact.warnings || []);
         const warningList = document.getElementById('shipping-warnings');
