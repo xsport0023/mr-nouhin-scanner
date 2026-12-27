@@ -151,16 +151,31 @@
     #guide-menu .guide-video button { margin:0; flex:1; }
     #guide-menu .guide-video a { background:#086961; color:white; align-content:center; }
     #guide-status { color:#153843; margin:18px; }
+    #logout-open { background:transparent; border:1px solid #608a93; color:#9fe6de; padding:12px; margin-top:12px; }
+    #logout-open:disabled { opacity:.5; }
+    #logout { max-width:420px; width:calc(100% - 32px); border:0; border-radius:14px; padding:22px; background:#122b36; color:white; text-align:center; }
+    #logout .choice-button, #login-uncertain .choice-button { margin-top:10px; }
+    #logout::backdrop { background:#070d19cc; }
     #guide-frame { border:0; width:100%; flex:1; min-height:0; background:white; }
   </style>
 </head>
 <body>
-  <section id="signin-screen" class="screen active" aria-label="サインイン">
+  <!-- はじめの表示。使える画面と合鍵を確かめる間に、サインインを見せない。ボタンは置かない（認証の前に業務へ進ませない） -->
+  <section id="page-start-screen" class="screen active" aria-label="確認しています">
+    <div class="card"><p>確認しています…</p></div>
+  </section>
+  <section id="signin-screen" class="screen" aria-label="サインイン">
     <div class="card">
       <h1>納品ちゃんログイン</h1>
       <p id="signin-message">Googleアカウントでサインインしてください。</p>
       <div id="g_id_signin" class="g_id_signin"></div>
     </div>
+  </section>
+  <section id="page-ask-screen" class="screen" aria-label="別の画面で開いています">
+    <div class="card"><h1>別の画面で開いています</h1><p>作業中の画面が、ほかに開いています。こちらで使うと、前の画面の印刷の待ちと読み取りの途中は消えます。</p><button id="page-ask-button" type="button">こちらで使う</button></div>
+  </section>
+  <section id="page-end-screen" class="screen" aria-label="この画面は終わりました">
+    <div class="card"><h1>この画面は終わりました</h1><p id="page-end-message"></p><button id="page-end-button" type="button">開き直す</button></div>
   </section>
   <section id="mode-screen" class="screen" aria-label="モード選択">
     <div class="card"><h1>処理モードを選択</h1><p>実行する作業を選んでください。</p>
@@ -171,6 +186,12 @@
         <button id="completion-mode-button" class="choice-button ship" type="button">納品(お渡し・発送)</button>
       </div>
       <button type="button" id="guide-open" aria-haspopup="dialog">現場マニュアル・操作動画</button>
+      <div id="login-uncertain" hidden><p>ログインを確認できていません。</p>
+        <button id="login-retry" class="choice-button" type="button">もう一度</button>
+        <button id="login-google" class="choice-button" type="button">Google でサインイン</button>
+      </div>
+      <p id="account-line" hidden></p>
+      <button type="button" id="logout-open" aria-haspopup="dialog">ログアウト</button>
       <label class="debug-option"><input id="perf-toggle" type="checkbox">速度を計測する</label>
       <label class="debug-option"><input id="perf-display-toggle" type="checkbox">計測結果を表示する</label>
       <div id="perf-actions" class="choice-list" hidden><button id="perf-send-button" class="choice-button" type="button">診断データを送信</button><button id="perf-copy-button" class="choice-button" type="button">診断結果をコピー</button><button id="perf-clear-button" class="choice-button" type="button">診断データを消去</button></div>
@@ -318,6 +339,12 @@
     <button id="install-hint-close" type="button">閉じる</button>
   </aside>
 
+  <dialog id="logout" aria-label="ログアウト">
+    <p id="logout-message"></p>
+    <button id="logout-this" class="choice-button" type="button">この端末だけ</button>
+    <button id="logout-all" class="choice-button" type="button">すべての端末</button>
+    <button id="logout-close" class="choice-button" type="button">やめる</button>
+  </dialog>
   <dialog id="guide" aria-label="発送・納品マニュアル">
     <header>
       <button type="button" id="guide-home" hidden>目次</button>
@@ -575,7 +602,7 @@
       }
 
       function persistCompletionRecoveryCapsule_(planId, logicalRequestId) {
-        if (!completionRecoveryAccountBinding) return false;
+        if (!completionRecoveryAccountBinding || !ownsPage_()) return false;
         try {
           const previous = readCompletionRecoveryCapsule_();
           // 未解決の別planを上書きすると、そのexecuteを再読込後に追えなくなる。
@@ -597,6 +624,7 @@
       }
 
       function clearCompletionRecoveryCapsule_() {
+        if (!ownsPage_()) return;
         try { localStorage.removeItem(COMPLETION_RECOVERY_STORAGE_KEY); } catch (error) { /* 残れば次回も安全なstatusへ戻る */ }
       }
 
@@ -1133,7 +1161,7 @@
             return await fetchJsonWithPerformance(action, request.body, scanMetrics, request.options);
           } catch (error) {
             lastError = error;
-            if (attempt === maxAttempts) throw error;
+            if (attempt === maxAttempts || error.failureCode === 'AUTH_SUPERSEDED') throw error;
             // **最終試行でない失敗は、呼出側の catch へ届かないまま捨てられていた。**
             // measurement は試行ごとに作り直されるので、2回目が成功すると1回目の
             // 計測は誰にも渡らない。**8/13の期限切れ9件は「2回とも超えた」ものだけで、
@@ -1150,6 +1178,344 @@
           }
         }
         throw lastError || new Error('読み取り結果を取得できませんでした。');
+      }
+
+      // ========== 使える画面は1つ（2026-12-27。判断259〜271。KL-1〜KL-6） ==========
+      //
+      // 認証が替わる・画面が2つになる、という場面を、動かしながら扱わない。
+      // **その画面を終わらせて、開き直す。** 終わった画面は何も送らず、端末の記録も変えない。
+      const ACTIVE_PAGE_KEY = 'scannerActivePageV1';
+      const ACTIVE_PAGE_ASK_KEY = 'scannerActivePageAskV1';
+      const DEVICE_KEY_STORAGE_KEY = 'scannerDeviceKeyV1';
+      const NO_AUTO_SIGN_IN_KEY = 'scannerNoAutoSignInV1';
+      const ACTIVE_PAGE_WAIT_MS = 3000;
+      const DEVICE_REQUEST_TIMEOUT_MS = 25000;
+      const SIGN_IN_EXPIRED_MESSAGE = 'サインインの有効期限が切れました。もう一度サインインしてください。';
+      let pageId = '';            // 使う権利を取ったときの番号。空なら、この仕組みを使えない端末
+      let pageEnded = false;
+      let pageWaiting = false;
+      let pageClaimed = false;
+      let releasePage_ = null;
+      let activeScreen = '';
+      let workBinding = '';       // いま（または中断したとき）の本人の値。サインインを出しても消さない
+      let accountEmail = '';
+      let deviceIssuing = false;
+      let deviceIssuedFor = '';
+      let deviceReloadKey = '';   // 保存した合鍵で開き直す予約（1回だけ使う）
+      let openRequestCount = 0;
+      let logoutBusy = false;
+      let googleButtonPending = false;
+
+      const never_ = () => new Promise(() => {});
+      function readStoredJson_(key) {
+        try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (error) { return null; }
+      }
+      function reloadPage_() { window.location.reload(); }
+
+      /** この画面が使える画面か。**奪われていたら、ここで終わる。** */
+      function ownsPage_() {
+        if (pageEnded || pageWaiting) return false;
+        if (!pageId) return true;
+        const current = readStoredJson_(ACTIVE_PAGE_KEY);
+        if (current && current.id !== pageId) endPage_('別の画面で開いています。');
+        return !pageEnded;
+      }
+
+      /** この画面を終わらせる。出すのは、終わりの文と読み込み直すボタンだけ。 */
+      function endPage_(message, buttonText = '開き直す') {
+        if (pageEnded) return;
+        stopCamera();
+        document.getElementById('noqr-busy').hidden = true;
+        document.getElementById('page-end-message').textContent = message;
+        document.getElementById('page-end-button').textContent = buttonText;
+        showScreen('page-end-screen');
+        pageEnded = true;
+        if (releasePage_) releasePage_();
+      }
+
+      /** 作業が残っているか。**画面の名前だけで決めない**（サインインの画面が印刷の待ちを持つことがある）。 */
+      function pageBusy_() {
+        return !['', 'mode-screen', 'signin-screen'].includes(activeScreen)
+          || printJobs.some(job => job.state === 'queued' || job.state === 'requesting')
+          || !!resumeContext || requestInFlight || finalizeInFlight || shippingContextLoading || noqrInFlight;
+      }
+
+      /**
+       * 使う権利を取る。
+       * @param {string|null} seen 「こちらで使う」を押したとき、尋ねた時点で使っていた画面の番号。はじめて開くときは null
+       * @return {Promise<string>} owner＝取れた ／ free＝仕組みの無い端末（今どおり動かす） ／ ask＝人に尋ねる
+       */
+      function claimPage_(seen) {
+        const locks = typeof navigator !== 'undefined' && navigator && navigator.locks;
+        const subtle = window.crypto && window.crypto.subtle;
+        if (!locks || typeof locks.request !== 'function' || typeof AbortController !== 'function' || !subtle) return Promise.resolve('free');
+        const id = createRequestId('page');
+        try {
+          localStorage.setItem(ACTIVE_PAGE_ASK_KEY + 'Test', id);
+          const saved = localStorage.getItem(ACTIVE_PAGE_ASK_KEY + 'Test') === id;
+          localStorage.removeItem(ACTIVE_PAGE_ASK_KEY + 'Test');
+          if (!saved) return Promise.resolve('free');
+        } catch (error) { return Promise.resolve('free'); }
+        pageWaiting = true;
+        return new Promise(resolve => {
+          const settle = result => { if (result !== 'ask') pageWaiting = false; resolve(result); };
+          const hold = () => {
+            localStorage.setItem(ACTIVE_PAGE_KEY, JSON.stringify({ id }));
+            pageId = id;
+            settle('owner');
+            return new Promise(release => { releasePage_ = release; });
+          };
+          const lost = () => { if (pageId === id) endPage_('別の画面で開いています。'); else settle('ask'); };
+          if (seen !== null) {
+            // 比べる・奪う・番号を書く、を1つずつ行う。2つの画面が同時に押しても、2番目は新しい番号を見る
+            locks.request(ACTIVE_PAGE_KEY + 'Move', () => {
+              if (activePageHolder_() !== seen) { claimPage_(null).then(resolve); return null; }
+              return new Promise(moved => {
+                locks.request(ACTIVE_PAGE_KEY, { steal: true }, () => { const kept = hold(); moved(); return kept; })
+                  .catch(error => { moved(); lost(error); });
+              });
+            }).catch(lost);
+            return;
+          }
+          locks.request(ACTIVE_PAGE_KEY, { ifAvailable: true }, lock => {
+            if (lock) return hold();
+            const waiting = new AbortController();
+            const timer = setTimeout(() => waiting.abort(), ACTIVE_PAGE_WAIT_MS);
+            locks.request(ACTIVE_PAGE_KEY, { signal: waiting.signal }, () => { clearTimeout(timer); return hold(); }).catch(lost);
+            localStorage.setItem(ACTIVE_PAGE_ASK_KEY, id);
+            return null;
+          }).catch(lost);
+        });
+      }
+
+      function activePageHolder_() { return (readStoredJson_(ACTIVE_PAGE_KEY) || {}).id || ''; }
+
+      function onPageClaimed_(result) {
+        if (result === 'ask') {
+          const seen = activePageHolder_();
+          const button = document.getElementById('page-ask-button');
+          button.disabled = false;
+          button.onclick = () => { button.disabled = true; claimPage_(seen).then(onPageClaimed_); };
+          showScreen('page-ask-screen');
+          return;
+        }
+        pageClaimed = true;
+        const saved = pageId ? readDeviceKey_() : null;
+        if (saved) startWithDeviceKey_(saved);
+        else if (activeScreen === 'page-ask-screen') showScreen('signin-screen');
+        initializeGoogleSignIn(0);
+      }
+
+      // ---- 端末の合鍵 ----
+      function isDeviceKey_(value) { return /^dk1_[0-9a-f]{64}$/.test(String(value || '')); }
+      function isAuthFailure_(data) {
+        return !!data && ['TOKEN_INVALID', 'TOKEN_MISSING', 'FORBIDDEN'].includes(data.error_code);
+      }
+      function readDeviceKey_() {
+        const saved = readStoredJson_(DEVICE_KEY_STORAGE_KEY);
+        return saved && isDeviceKey_(saved.key) && typeof saved.binding === 'string' && saved.binding ? saved : null;
+      }
+      /** 端末から合鍵を消し、次に開いたとき自動でサインインしない旗を立てる。消えたら true。 */
+      function dropDeviceKey_() {
+        // 別々に行う。旗の保存は容量切れで失敗しうる。それで合鍵を残さない
+        try { localStorage.removeItem(DEVICE_KEY_STORAGE_KEY); } catch (error) { /* 下の読み直しで分かる */ }
+        try { localStorage.setItem(NO_AUTO_SIGN_IN_KEY, '1'); } catch (error) { /* 旗が無くても合鍵は消えている */ }
+        try {
+          return localStorage.getItem(DEVICE_KEY_STORAGE_KEY) === null;
+        } catch (error) { return false; }
+      }
+      /** 断られた合鍵を消す。**いま保存に在る合鍵と同じときだけ**（遅れて届いた前の合鍵の「無効」で消さない）。 */
+      function forgetRejectedDeviceKey_(key, data) {
+        if (data.error_code !== 'TOKEN_INVALID' && data.error_code !== 'FORBIDDEN') return;
+        const saved = readDeviceKey_();
+        if (ownsPage_() && saved && saved.key === key) dropDeviceKey_();
+      }
+      function noAutoSignIn_() {
+        try { return localStorage.getItem(NO_AUTO_SIGN_IN_KEY) === '1'; } catch (error) { return false; }
+      }
+
+      /**
+       * device_… 専用の送信。**期限は、本文を読み終えるまで。** 期限のあとに届いた本文は使わない。
+       * @return {Promise<Object|null>} null は「確かめられない」
+       */
+      async function deviceRequest_(action, token, extra = {}, afterEnd = false) {
+        if (!afterEnd && !ownsPage_()) return never_();
+        const request = buildApiRequest_(Object.assign({ action, id_token: token }, extra));
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        let timer = null;
+        let data = null;
+        try {
+          const expired = new Promise((resolve, reject) => {
+            timer = setTimeout(() => { reject(new Error('timeout')); if (controller) controller.abort(); }, DEVICE_REQUEST_TIMEOUT_MS);
+          });
+          const received = fetch(request.options.url, Object.assign({ method: 'POST', body: request.body },
+            controller ? { signal: controller.signal } : {})).then(response => response.text()).then(text => JSON.parse(text));
+          data = await Promise.race([received, expired]);
+        } catch (error) {
+          data = null;
+        } finally {
+          clearTimeout(timer);
+        }
+        if (!afterEnd && !ownsPage_()) return never_();
+        return data && typeof data === 'object' ? data : null;
+      }
+
+      /** モード選択に着いた・通信やマニュアルや確認が終わったときに呼ぶ。 */
+      function onModeQuiet_() {
+        renderAccount_();
+        issueDeviceKeyIfNeeded_();
+        reloadWithDeviceKey_();
+      }
+
+      function modeIsQuiet_() {
+        return activeScreen === 'mode-screen' && !document.getElementById('logout').open && !pageBusy_();
+      }
+
+      /** Google で認証したあと、裏で合鍵を1つ発行して保存する。**この画面の認証は替えない。** */
+      async function issueDeviceKeyIfNeeded_() {
+        if (!pageId || !idToken || isDeviceKey_(idToken) || deviceIssuing || deviceIssuedFor === idToken) return;
+        if (!workBinding || !modeIsQuiet_() || !ownsPage_()) return;
+        const token = idToken;
+        deviceIssuedFor = token;
+        deviceIssuing = true;
+        renderAccount_();
+        const data = await deviceRequest_('device_issue', token);
+        deviceIssuing = false;
+        renderAccount_();
+        if (idToken !== token) {
+          // 待つ間に認証が替わった。古い結果は使わず、今の認証で発行し直す（作業中なら、次にモード選択へ着いたとき）
+          issueDeviceKeyIfNeeded_();
+          return;
+        }
+        if (!data || data.ok !== true || !isDeviceKey_(data.device_key) || data.binding !== workBinding) return;
+        if (!ownsPage_()) return;
+        const text = JSON.stringify({ key: data.device_key, binding: data.binding });
+        try {
+          localStorage.setItem(DEVICE_KEY_STORAGE_KEY, text);
+          if (localStorage.getItem(DEVICE_KEY_STORAGE_KEY) !== text) return;
+        } catch (error) { return; }
+        deviceReloadKey = data.device_key;
+        reloadWithDeviceKey_();
+      }
+
+      /** 保存した合鍵で開き直す。**作業もマニュアルも確認も開いていないモード選択で、1回だけ。** */
+      function reloadWithDeviceKey_() {
+        if (!deviceReloadKey || !modeIsQuiet_() || openRequestCount > 0 || document.getElementById('guide').open) return;
+        if (!ownsPage_()) return;
+        const saved = readDeviceKey_();
+        const same = !!saved && saved.key === deviceReloadKey;
+        deviceReloadKey = '';
+        if (same) reloadPage_();
+      }
+
+      function startWithDeviceKey_(saved) {
+        idToken = saved.key;
+        workBinding = saved.binding;
+        completionRecoveryAccountBinding = saved.binding;
+        const recovery = !!readCompletionRecoveryCapsule_();
+        if (recovery) {
+          showLoading('ログインを確認しています…');
+          requestInFlight = true;
+        } else {
+          showModeSelect();
+        }
+        checkDeviceKey_(recovery);
+      }
+
+      /** 合鍵が今も通るかを確かめる。recovery なら、サーバーの本人の値を得てから確定の照会へ進む。 */
+      async function checkDeviceKey_(recovery) {
+        const key = idToken;
+        document.getElementById('login-uncertain').hidden = true;
+        const data = await deviceRequest_('device_check', key);
+        if (idToken !== key) return;
+        if (isAuthFailure_(data)) {
+          const saved = readDeviceKey_();
+          if (!recovery && saved && saved.key !== key) return;   // 保存が別の合鍵に替わっている。何も変えない
+          forgetRejectedDeviceKey_(key, data);
+          // 始めた作業は止めない。次の業務の要求で、今の期限切れと同じ扱いになる
+          if (!logoutBusy && (recovery || (activeScreen === 'mode-screen' && !pageBusy_()))) showSignIn(SIGN_IN_EXPIRED_MESSAGE);
+          return;
+        }
+        const confirmed = !!data && data.ok === true && !!data.binding;
+        if (confirmed) {
+          workBinding = data.binding;
+          completionRecoveryAccountBinding = data.binding;
+          accountEmail = String(data.email || '');
+          renderAccount_();
+        } else {
+          document.getElementById('login-uncertain').hidden = false;
+        }
+        if (!recovery) return;
+        requestInFlight = false;
+        if (!confirmed || !(await restoreCompletionRecoveryAfterSignIn_())) showModeSelect();
+      }
+
+      function renderAccount_() {
+        const line = document.getElementById('account-line');
+        line.hidden = !accountEmail;
+        line.textContent = accountEmail ? `アカウント: ${accountEmail}` : '';
+        document.getElementById('logout-open').disabled = deviceIssuing;
+      }
+
+      function disableGoogleAutoSelect_() {
+        try { window.google.accounts.id.disableAutoSelect(); } catch (error) { /* 旗が在るので、次に開いても自動では入らない */ }
+      }
+
+      function openLogout_() {
+        if (!idToken || pageBusy_() || deviceIssuing || !ownsPage_()) {
+          showToast('処理中です。終わってから、もう一度押してください。', 'warning');
+          return;
+        }
+        document.getElementById('logout-message').textContent = 'ログアウトします。どちらかを選んでください。端末をなくしたときは「すべての端末」を選びます。';
+        document.getElementById('logout-all').textContent = 'すべての端末';
+        document.getElementById('logout').showModal();
+      }
+
+      function setLogoutBusy_(busy) {
+        logoutBusy = busy;
+        ['logout-this', 'logout-all', 'logout-close'].forEach(id => { document.getElementById(id).disabled = busy; });
+      }
+
+      /** 端末の側を先に済ませて画面を終え、そのあとサーバーの側を無効にする（結果は、文だけを変える）。 */
+      async function logoutThisDevice_() {
+        if (logoutBusy || pageBusy_() || deviceIssuing || !ownsPage_()) return;
+        const saved = readDeviceKey_();
+        const key = saved ? saved.key : (isDeviceKey_(idToken) ? idToken : '');
+        const dropped = dropDeviceKey_();
+        disableGoogleAutoSelect_();
+        idToken = '';
+        const local = dropped ? 'この端末からはログアウトしました。' : 'この端末のログイン情報を消せませんでした。';
+        endPage_(key ? local + 'サーバー側の無効化を確かめています…' : (dropped ? 'ログアウトしました。' : local), 'サインインへ');
+        if (!key) return;
+        const data = await deviceRequest_('device_revoke', key, { scope: 'this' }, true);
+        const revoked = !!data && (data.ok === true || data.error_code === 'TOKEN_INVALID');
+        document.getElementById('page-end-message').textContent = revoked
+          ? (dropped ? 'ログアウトしました。' : local)
+          : local + 'サーバー側の無効化は確認できていません。';
+      }
+
+      /** 先にサーバーで無効にする。確かめられなければ、端末の合鍵は残す。 */
+      async function logoutAllDevices_() {
+        if (logoutBusy || pageBusy_() || deviceIssuing || !ownsPage_()) return;
+        const token = idToken;
+        setLogoutBusy_(true);
+        document.getElementById('logout-message').textContent = 'すべての端末を無効にしています…';
+        const data = await deviceRequest_('device_revoke', token, { scope: 'all' });
+        setLogoutBusy_(false);
+        if (data && data.ok === true) {
+          dropDeviceKey_();
+          disableGoogleAutoSelect_();
+          idToken = '';
+          endPage_('すべての端末からログアウトしました。', 'サインインへ');
+          return;
+        }
+        if (isAuthFailure_(data)) {
+          forgetRejectedDeviceKey_(token, data);
+          showSignIn('ログインが切れているため、無効にできたか確認できていません。サインインしてから、もう一度「すべての端末」を選んでください。');
+          return;
+        }
+        document.getElementById('logout-message').textContent = '無効にできたか確認できていません。すでに無効になっている可能性もあります。';
+        document.getElementById('logout-all').textContent = 'もう一度';
       }
 
       async function fetchJsonWithPerformance(action, body, scanMetrics, options = {}) {
@@ -1185,7 +1551,10 @@
           serverMarks: []
         };
 
+        openRequestCount += 1;
         try {
+          // 終わった画面は送らない。待っている側を進ませないため、約束を完了させない
+          if (!ownsPage_()) await never_();
           const response = await fetchWithDeadline_(options.url || GAS_URL, { method: 'POST', body }, measurement.timeoutMs);
           const headersAt = nowMs();
           measurement.headersMs = headersAt - measurement.fetchStartedAt;
@@ -1223,8 +1592,20 @@
               measurement.transportOverheadMs = Math.max(0, measurement.fetchRttMs - measurement.serverTotalMs);
             }
           }
+          if (!ownsPage_()) await never_();
+          if (isAuthFailure_(data)) {
+            const usedToken = JSON.parse(body.get('payload')).id_token;
+            if (usedToken !== idToken) {
+              // 認証し直す前に送った要求の、遅れた失敗。**今の認証は切れていない**ので、通信の失敗として扱う
+              const superseded = new Error('認証し直す前の要求の応答です。');
+              superseded.failureCode = 'AUTH_SUPERSEDED';
+              throw superseded;
+            }
+            if (isDeviceKey_(usedToken)) forgetRejectedDeviceKey_(usedToken, data);
+          }
           return { data, measurement };
         } catch (error) {
+          if (!ownsPage_()) await never_();
           measurement.timedOut = Boolean(error && error.failureCode === 'CLIENT_TIMEOUT');
           measurement.failureCode = (error && error.failureCode) || '';
           const failedAt = nowMs();
@@ -1232,6 +1613,9 @@
           if (!Number.isFinite(measurement.jsonReadyAt)) measurement.jsonReadyAt = failedAt;
           error.performanceMeasurement = measurement;
           throw error;
+        } finally {
+          openRequestCount -= 1;
+          if (deviceReloadKey) setTimeout(reloadWithDeviceKey_, 0);
         }
       }
 
@@ -1632,6 +2016,7 @@
       let lastHandledCredential = '';
 
       window.handleSignIn = async function(response) {
+        if (!ownsPage_()) return;
         if (!response || !response.credential) {
           showSignIn('サインインに失敗しました。もう一度お試しください。');
           return;
@@ -1660,12 +2045,48 @@
         // **サインインのたびに捨てる。** 同じ人かどうかを端末側で判定しない。
         // サインインはバッチごとには走らないので、S1の次バッチ高速化を損なわない
         discardShippingContext_();
-        completionRecoveryAccountBinding = await completionAccountBindingFromToken_(idToken);
+        const previousBinding = workBinding;
+        const binding = await completionAccountBindingFromToken_(idToken);
+        if (!ownsPage_()) return;
+        // **続けるのは、同じ人と確かめられたときだけ。** 前の人の印刷の待ちや宛先を、次の人に渡さない
+        const interrupted = !!resumeContext || printJobs.some(job => job.state === 'queued' || job.state === 'requesting');
+        const known = !!previousBinding && !!binding;
+        if (known ? previousBinding !== binding : interrupted) {
+          dropDeviceKey_();
+          endPage_(known ? 'アカウントが替わりました。開き直してサインインしてください。'
+            : '同じ人か確かめられないため、中断した作業を続けられません。開き直してサインインし、読み取りからやり直してください。');
+          return;
+        }
+        workBinding = binding;
+        completionRecoveryAccountBinding = binding;
+        replaceDeviceKeyAfterGoogle_();
         if (resumeContext) resumeAuthenticatedBatch();
         else if (!(await restoreCompletionRecoveryAfterSignIn_())) showModeSelect();
       };
 
+      /** Google で認証したら、保存に在る合鍵は誰のものでも捨てる。新しい合鍵は、モード選択に着いてから発行する。 */
+      function replaceDeviceKeyAfterGoogle_() {
+        deviceReloadKey = '';
+        accountEmail = emailFromGoogleToken_(idToken);
+        document.getElementById('login-uncertain').hidden = true;
+        const saved = readDeviceKey_();
+        if (saved) dropDeviceKey_();
+        try { localStorage.removeItem(NO_AUTO_SIGN_IN_KEY); } catch (error) { /* 残れば、次に開いたときボタンだけになる */ }
+        if (saved) deviceRequest_('device_revoke', saved.key, { scope: 'this' });
+      }
+
+      /** 画面に出すためだけに読む。**認証の判断には使わない**（判断はサーバー）。 */
+      function emailFromGoogleToken_(token) {
+        try {
+          const encoded = String(token).split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+          return String(JSON.parse(atob(encoded + '='.repeat((4 - encoded.length % 4) % 4))).email || '');
+        } catch (error) { return ''; }
+      }
+
       function showScreen(id) {
+        if (pageEnded) return;
+        activeScreen = id;
+        if (id !== 'mode-screen' && document.getElementById('logout').open) document.getElementById('logout').close();
         if (id !== 'mode-screen' && document.getElementById('guide').open) document.getElementById('guide').close();
         if (screenTransitionUnlockTimer !== null) {
           clearTimeout(screenTransitionUnlockTimer);
@@ -1741,6 +2162,7 @@
         discardShippingContext_();
         document.getElementById('signin-message').textContent = message || 'Googleアカウントでサインインしてください。';
         showScreen('signin-screen');
+        if (googleButtonPending) renderGoogleButton_();
       }
 
       function showForbidden() {
@@ -1760,6 +2182,7 @@
         completionConsolidation = '';
         completionStep = '';
         showScreen('mode-screen');
+        onModeQuiet_();
       }
 
       function returnHome_() {
@@ -2065,7 +2488,22 @@
         return new Date(epoch).toISOString();
       }
 
+      function renderGoogleButton_() {
+        googleButtonPending = false;
+        google.accounts.id.renderButton(document.getElementById('g_id_signin'), {
+          type: 'standard',
+          size: 'large',
+          theme: 'filled_blue'
+        });
+      }
+
       function initializeGoogleSignIn(attempt = 0) {
+        // 先に、使える画面が1つになるようにする。合鍵が在れば、サインインを出さずに始める
+        if (!pageClaimed && typeof navigator !== 'undefined' && navigator && navigator.locks) {
+          claimPage_(null).then(onPageClaimed_);
+          return;
+        }
+        if (activeScreen === '') showScreen('signin-screen');   // 合鍵で始まらなかった
         if (!window.google || !google.accounts || !google.accounts.id) {
           if (attempt < 40) setTimeout(() => initializeGoogleSignIn(attempt + 1), 250);
           return;
@@ -2073,14 +2511,12 @@
         google.accounts.id.initialize({
           client_id: GOOGLE_CLIENT_ID,
           callback: window.handleSignIn,
-          auto_select: true
+          auto_select: !noAutoSignIn_()
         });
-        google.accounts.id.renderButton(document.getElementById('g_id_signin'), {
-          type: 'standard',
-          size: 'large',
-          theme: 'filled_blue'
-        });
-        google.accounts.id.prompt();
+        // 見えていない画面にはボタンを描かない。サインインの画面を出すときに描く
+        if (activeScreen === 'signin-screen') renderGoogleButton_();
+        else googleButtonPending = true;
+        if (!idToken && !noAutoSignIn_()) google.accounts.id.prompt();
       }
 
       function maybeShowInstallHint() {
@@ -2698,6 +3134,7 @@
           });
           const result = await fetchJsonWithPerformance('ship_done_probe', request.body, null, request.options);
           const data = result.data || {};
+          if (handleAuthError(data)) return;
           if (data.status === 'OK') {
             completionProbeNoCandidateCount = 0;
             completionRawTrackingValue = data.tracking_number || '';
@@ -2813,6 +3250,7 @@
         // 外部更新を送る**前**に復帰情報を残す。保存できない端末ではP5を送らない。
         // 追跡番号とtokenはカプセルへ入れず、plan_idから読み取り専用P6だけを行う。
         const executeLogicalRequestId = createRequestId('req');
+        if (!ownsPage_()) return never_();
         if (!persistCompletionRecoveryCapsule_(completionPlanId, executeLogicalRequestId)) {
           requestInFlight = false;
           resetCompletionConfirmButton_();
@@ -2822,6 +3260,8 @@
         }
 
         let measurement = null;
+        // 認証か計画が替わっていたら、この応答を画面と記録に使わない。結果は、復帰の照会が出す
+        const superseded = completionResponseGuard_();
         try {
           const request = buildApiRequest_({
             action: 'ship_done_execute',
@@ -2832,6 +3272,7 @@
           const result = await fetchJsonWithPerformance('ship_done_execute', request.body, null, request.options);
           const data = result.data;
           measurement = result.measurement;
+          if (superseded()) return;
           if (handleAuthError(data)) {
             resetCompletionConfirmButton_();
             finishRequestPerformance(measurement, 'auth_error');
@@ -2853,6 +3294,7 @@
           finishRequestPerformance(measurement, data.complete === true ? 'success' : 'incomplete');
         } catch (error) {
           measurement = error.performanceMeasurement || measurement;
+          if (superseded()) return;
           // P5を再送してはいけない。ただし保存済み計画・消込ログを読むだけのP6は
           // 副作用が無いため、応答不達時に限って最大2回まで自動照会する。
           if (completionPlanId) {
@@ -2862,8 +3304,15 @@
           }
           finishRequestPerformance(measurement, error.failureCode === 'BAD_RESPONSE' ? 'bad_response' : 'network_error');
         } finally {
-          requestInFlight = false;
+          if (!superseded()) requestInFlight = false;
         }
+      }
+
+      /** 送ったときの認証と計画を覚え、あとで「今と違うか」を答える関数を返す。 */
+      function completionResponseGuard_() {
+        const sentToken = idToken;
+        const sentPlanId = completionPlanId;
+        return () => idToken !== sentToken || completionPlanId !== sentPlanId;
       }
 
       function renderCompletionExecutionResult_(result) {
@@ -3086,6 +3535,7 @@
         });
       }
 
+      let completionStatusRun = 0;
       // P6: 保存済み計画と消込ログだけを読む。外部更新を再送しない。
       async function checkCompletionStatus_(options = {}) {
         const automatic = options.automatic === true;
@@ -3105,6 +3555,8 @@
           return;
         }
         const button = document.getElementById('completion-status-button');
+        const superseded = completionResponseGuard_();
+        const run = (completionStatusRun += 1);
         requestInFlight = true;
         button.disabled = true;
         button.textContent = '結果を確認中…';
@@ -3123,6 +3575,7 @@
               const result = await fetchJsonWithPerformance('ship_done_status', request.body, null, request.options);
               const data = result.data || {};
               measurement = result.measurement;
+              if (superseded()) return;
               if (handleAuthError(data)) { finishRequestPerformance(measurement, 'auth_error'); return; }
               if (!data.ok && (data.error_code === 'STATUS_MAYBE_IN_PROGRESS' || data.error_code === 'STATUS_UNCONFIRMED')) {
                 // LG-3: 照会のボタンを出し、確定は押せないまま（renderCompletionExecutionResult_ の同じ分岐）
@@ -3158,9 +3611,11 @@
               return;
             } catch (error) {
               measurement = error.performanceMeasurement || measurement;
+              if (superseded()) return;
               if (attempt < maxAttempts) {
                 showLoading(`発送確定の応答を確認できませんでした。\n結果を照会しています（${attempt + 1}回目/${maxAttempts}回・読み取り専用・外部処理は実行しません）。`);
                 await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+                if (superseded()) return;
                 continue;
               }
               if (automatic) {
@@ -3175,9 +3630,12 @@
             }
           }
         } finally {
-          requestInFlight = false;
-          button.disabled = false;
-          button.textContent = '結果を確認する（読み取り専用）';
+          // 古い照会の後片付けが、新しい照会の「通信中」を下ろさない
+          if (!superseded()) requestInFlight = false;
+          if (run === completionStatusRun) {
+            button.disabled = false;
+            button.textContent = '結果を確認する（読み取り専用）';
+          }
         }
       }
 
@@ -4007,7 +4465,9 @@
       function noqrWithLock_(fn) {
         const locks = (typeof navigator !== 'undefined' && navigator && navigator.locks) ? navigator.locks : null;
         if (!locks || typeof locks.request !== 'function') return null;
-        return locks.request(NOQR_PENDING_STORAGE_KEY, () => fn());
+        // **ロックを得たあと、書く直前に確かめる。** 終わった画面なら、何も書かずにロックを放してから止まる
+        return locks.request(NOQR_PENDING_STORAGE_KEY, () => (ownsPage_() ? { value: fn() } : null))
+          .then(result => (result ? result.value : never_()));
       }
 
       /**
@@ -4578,9 +5038,28 @@
           reset();
           menu.replaceChildren();
           select.replaceChildren();
+          onModeQuiet_();
         });
       }
       setupFieldGuide_();
+      document.getElementById('page-end-button').addEventListener('click', reloadPage_);
+      document.getElementById('logout-open').addEventListener('click', openLogout_);
+      document.getElementById('logout-this').addEventListener('click', logoutThisDevice_);
+      document.getElementById('logout-all').addEventListener('click', logoutAllDevices_);
+      document.getElementById('logout-close').addEventListener('click', () => document.getElementById('logout').close());
+      document.getElementById('logout').addEventListener('cancel', event => { if (logoutBusy) event.preventDefault(); });
+      document.getElementById('logout').addEventListener('close', onModeQuiet_);
+      document.getElementById('login-retry').addEventListener('click', () => {
+        const saved = readDeviceKey_();
+        if (saved && saved.key === idToken) startWithDeviceKey_(saved);
+        else showSignIn();
+      });
+      document.getElementById('login-google').addEventListener('click', () => showSignIn());
+      // 別の画面から「譲ってほしい」と頼まれたら、**いまの自分の状態で**決める。作業が残っていれば何もしない
+      if (typeof window.addEventListener === 'function') window.addEventListener('storage', event => {
+        if (event.key !== ACTIVE_PAGE_ASK_KEY || !event.newValue || !pageId || pageEnded || pageBusy_()) return;
+        endPage_('別の画面で開いています。');
+      });
       document.getElementById('print-mode-button').addEventListener('click', startPrintMode);
       // 処理モード選択へ戻るボタン（9画面。要件 B1・B2）。既存の3つの「モード選択へ戻る」は動きを変えない（B4）
       ['camera-mode-return', 'loading-mode-return', 'error-mode-return', 'team-mode-return', 'carrier-confirmation-mode-return',
