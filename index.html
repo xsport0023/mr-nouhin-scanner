@@ -192,8 +192,6 @@
       </div>
       <p id="account-line" hidden></p>
       <button type="button" id="logout-open" aria-haspopup="dialog">ログアウト</button>
-      <label class="debug-option"><input id="perf-toggle" type="checkbox">速度を計測する</label>
-      <label class="debug-option"><input id="perf-display-toggle" type="checkbox">計測結果を表示する</label>
       <div id="perf-actions" class="choice-list" hidden><button id="perf-send-button" class="choice-button" type="button">診断データを送信</button><button id="perf-copy-button" class="choice-button" type="button">診断結果をコピー</button><button id="perf-clear-button" class="choice-button" type="button">診断データを消去</button></div>
     </div>
   </section>
@@ -367,8 +365,6 @@
       const context = canvas.getContext('2d', { willReadFrequently: true });
       const toast = document.getElementById('toast');
       const scanFrameElement = document.getElementById('scan-frame');
-      const perfToggle = document.getElementById('perf-toggle');
-      const perfDisplayToggle = document.getElementById('perf-display-toggle');
       const perfActions = document.getElementById('perf-actions');
       const perfPanel = document.getElementById('perf-panel');
       const perfOutput = document.getElementById('perf-output');
@@ -687,8 +683,6 @@
         try {
           debugPerformanceEnabled = localStorage.getItem(PERF_ENABLED_STORAGE_KEY) === '1';
           debugPerformanceVisible = localStorage.getItem(PERF_VISIBLE_STORAGE_KEY) === '1';
-          perfToggle.checked = debugPerformanceEnabled;
-          perfDisplayToggle.checked = debugPerformanceVisible;
           perfActions.hidden = !debugPerformanceEnabled;
           const saved = JSON.parse(localStorage.getItem(PERF_SAMPLES_STORAGE_KEY) || '[]');
           // **古い版は読める。新しい版は読めない。**
@@ -705,8 +699,6 @@
           performanceSamples = [];
           debugPerformanceEnabled = false;
           debugPerformanceVisible = false;
-          perfToggle.checked = false;
-          perfDisplayToggle.checked = false;
           perfActions.hidden = true;
         }
       }
@@ -5163,22 +5155,6 @@
       document.getElementById('install-hint-close').addEventListener('click', () => {
         document.getElementById('install-hint').classList.remove('show');
       });
-      perfToggle.addEventListener('change', () => {
-        debugPerformanceEnabled = perfToggle.checked;
-        try { localStorage.setItem(PERF_ENABLED_STORAGE_KEY, debugPerformanceEnabled ? '1' : '0'); } catch (error) { /* 保存不可でも診断表示は続ける */ }
-        perfActions.hidden = !debugPerformanceEnabled;
-        if (!debugPerformanceEnabled) {
-          debugPerformanceVisible = false;
-          perfDisplayToggle.checked = false;
-          try { localStorage.setItem(PERF_VISIBLE_STORAGE_KEY, '0'); } catch (error) { /* 表示だけ消す */ }
-        }
-        renderPerformancePanel();
-      });
-      perfDisplayToggle.addEventListener('change', () => {
-        debugPerformanceVisible = debugPerformanceEnabled && perfDisplayToggle.checked;
-        try { localStorage.setItem(PERF_VISIBLE_STORAGE_KEY, debugPerformanceVisible ? '1' : '0'); } catch (error) { /* 保存不可でも表示は続ける */ }
-        renderPerformancePanel();
-      });
       // **未送信のぶんだけ送る。** 押すたびに全件を送ると、シートに同じ行が積み上がる。
       // 送れたものへ印を付けるので、続けて押しても増えない。
       async function sendPerformanceSamples_() {
@@ -5284,6 +5260,8 @@
         try { localStorage.removeItem(PERF_SAMPLES_STORAGE_KEY); } catch (error) { /* 表示だけは消去する */ }
         renderPerformancePanel();
       });
+      // 計測の切り替えは画面から外した（2026-12-27。判断280）。前にオンにした端末で計測が動き続けないよう、オフへ戻す
+      try { [PERF_ENABLED_STORAGE_KEY, PERF_VISIBLE_STORAGE_KEY].forEach(key => localStorage.removeItem(key)); } catch (error) { /* 読めない端末では、もともとオフで始まる */ }
       loadPerformanceDiagnostics_();
       initializeGoogleSignIn();
     })();
